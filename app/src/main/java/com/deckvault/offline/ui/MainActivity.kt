@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.PopupMenu
@@ -44,19 +45,26 @@ import com.deckvault.offline.util.DeckShareHelper
 import com.deckvault.offline.util.GitHubReleaseInfo
 import com.deckvault.offline.util.ShortcutHelper
 import com.deckvault.offline.util.UpdateCheckResult
+import com.google.android.material.chip.Chip
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 class MainActivity : AppCompatActivity() {
+
+    private sealed class FolderFilter {
+        data object All : FolderFilter()
+        data object Uncategorized : FolderFilter()
+        data class Named(val name: String) : FolderFilter()
+    }
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var repo: DeckRepository
     private lateinit var adapter: DeckAdapter
     private var currentQueuedCount: Int = 0
     private var isOptimizingNow: Boolean = false
+    private var currentFilter: FolderFilter = FolderFilter.All
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -82,6 +90,7 @@ class MainActivity : AppCompatActivity() {
         adapter = DeckAdapter(
             onOpen = { openDeck(it) },
             onPin = { ShortcutHelper.pinDeckShortcut(this, it) },
+            onCategoryClick = { showMoveToFolderDialog(it) },
             onMore = { deck, anchor -> showDeckOptionsMenu(deck, anchor) }
         )
 
@@ -95,6 +104,10 @@ class MainActivity : AppCompatActivity() {
         }
         binding.btnImport.setOnClickListener {
             importZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+        }
+        binding.btnEditFolder.setOnClickListener {
+            val active = currentFilter as? FolderFilter.Named ?: return@setOnClickListener
+            showFolderActionsDialog(active.name)
         }
 
         requestNotificationPermissionIfNeeded()
@@ -126,7 +139,7 @@ class MainActivity : AppCompatActivity() {
         }
         val betaBadge = if (release.isPreRelease) " [Beta]" else ""
         MaterialAlertDialogBuilder(this)
-            .setTitle("DeckVault Update ${release.tagName}$betaBadge")
+            .setTitle("SiteVault Update ${release.tagName}$betaBadge")
             .setMessage("A newer version$sizeStr is available on GitHub.\n\n${release.notes}")
             .setPositiveButton("Download in Browser") { _, _ ->
                 AppUpdateManager.openReleaseDownloadInBrowser(this, release)
@@ -326,21 +339,304 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshList() {
-        val decks = repo.getAllDecks()
-        adapter.submitList(decks)
-        binding.layoutEmpty.visibility = if (decks.isEmpty()) View.VISIBLE else View.GONE
-        val totalBytes = decks.sumOf { it.totalBytes }
-        binding.tvStorageSummary.text = if (decks.isEmpty()) {
-            getString(R.string.subtitle_tagline)
-        } else {
-            "${decks.size} offline deck(s) • ${DeckRepository.formatBytes(totalBytes)} total"
+        val allDecks = repo.getAllDecks()
+        val folders = repo.getFolders()
+
+        val activeFilter = currentFilter
+        if (activeFilter is FolderFilter.Named) {
+            val matched = folders.firstOrNull { it.equals(activeFilter.name, ignoreCase = true) }
+            currentFilter = if (matched != null) FolderFilter.Named(matched) else FolderFilter.All
         }
+
+        refreshFolderChips(allDecks, folders)
+
+        val filtered = when (val f = currentFilter) {
+            is FolderFilter.All -> allDecks
+            is FolderFilter.Uncategorized -> allDecks.filter { it.category.isBlank() }
+            is FolderFilter.Named -> allDecks.filter { it.category.equals(f.name, ignoreCase = true) }
+        }
+        adapter.submitList(filtered)
+
+        binding.btnEditFolder.visibility = if (currentFilter is FolderFilter.Named) View.VISIBLE else View.GONE
+
+        if (allDecks.isEmpty()) {
+            binding.layoutEmpty.visibility = View.VISIBLE
+            binding.tvEmptyTitle.text = getString(R.string.empty_title)
+            binding.tvEmptySubtitle.text = getString(R.string.empty_subtitle)
+        } else if (filtered.isEmpty()) {
+            binding.layoutEmpty.visibility = View.VISIBLE
+            binding.tvEmptyTitle.text = "No sites in this folder"
+            binding.tvEmptySubtitle.text =
+                "Move a saved site here or clone a new website directly into this folder."
+        } else {
+            binding.layoutEmpty.visibility = View.GONE
+        }
+
+        val totalBytes = allDecks.sumOf { it.totalBytes }
+        val filteredBytes = filtered.sumOf { it.totalBytes }
+        binding.tvStorageSummary.text = when (val f = currentFilter) {
+            is FolderFilter.All -> {
+                if (allDecks.isEmpty()) {
+                    getString(R.string.subtitle_tagline)
+                } else {
+                    "${allDecks.size} offline site(s) • ${DeckRepository.formatBytes(totalBytes)} total"
+                }
+            }
+
+            is FolderFilter.Uncategorized -> {
+                "${filtered.size} Uncategorized • ${DeckRepository.formatBytes(filteredBytes)} (${DeckRepository.formatBytes(totalBytes)} total)"
+            }
+
+            is FolderFilter.Named -> {
+                "${filtered.size} in ${f.name} • ${DeckRepository.formatBytes(filteredBytes)} (${DeckRepository.formatBytes(totalBytes)} total)"
+            }
+        }
+    }
+
+    private fun refreshFolderChips(allDecks: List<SavedDeck>, folders: List<String>) {
+        val group = binding.chipGroupFolders
+        group.removeAllViews()
+        val inflater = LayoutInflater.from(this)
+
+        fun addChip(label: String, isChecked: Boolean, isCheckable: Boolean): Chip {
+            val chip = inflater.inflate(R.layout.item_folder_chip, group, false) as Chip
+            chip.text = label
+            chip.isCheckable = isCheckable
+            chip.isChecked = isCheckable && isChecked
+            group.addView(chip)
+            return chip
+        }
+
+        val allChip = addChip(
+            label = "${getString(R.string.folder_all)} (${allDecks.size})",
+            isChecked = currentFilter is FolderFilter.All,
+            isCheckable = true
+        )
+        allChip.setOnClickListener {
+            currentFilter = FolderFilter.All
+            refreshList()
+        }
+
+        folders.forEach { folder ->
+            val count = allDecks.count { it.category.equals(folder, ignoreCase = true) }
+            val chip = addChip(
+                label = "$folder ($count)",
+                isChecked = (currentFilter as? FolderFilter.Named)?.name.equals(folder, ignoreCase = true),
+                isCheckable = true
+            )
+            chip.setOnClickListener {
+                currentFilter = FolderFilter.Named(folder)
+                refreshList()
+            }
+            chip.setOnLongClickListener {
+                showFolderActionsDialog(folder)
+                true
+            }
+        }
+
+        if (folders.isNotEmpty()) {
+            val uncatCount = allDecks.count { it.category.isBlank() }
+            val uncatChip = addChip(
+                label = "${getString(R.string.folder_uncategorized)} ($uncatCount)",
+                isChecked = currentFilter is FolderFilter.Uncategorized,
+                isCheckable = true
+            )
+            uncatChip.setOnClickListener {
+                currentFilter = FolderFilter.Uncategorized
+                refreshList()
+            }
+        }
+
+        val addFolderChip = addChip(
+            label = getString(R.string.folder_add),
+            isChecked = false,
+            isCheckable = false
+        )
+        addFolderChip.setOnClickListener {
+            showCreateFolderDialog { created ->
+                currentFilter = FolderFilter.Named(created)
+                refreshList()
+            }
+        }
+    }
+
+    private fun showCreateFolderDialog(onCreated: (String) -> Unit) {
+        val container = FrameLayout(this)
+        val padH = (24 * resources.displayMetrics.density).toInt()
+        val padV = (12 * resources.displayMetrics.density).toInt()
+        container.setPadding(padH, padV, padH, padV)
+
+        val input = EditText(this).apply {
+            hint = "Folder name (e.g. Work Decks, Flash Games)"
+            setSingleLine(true)
+        }
+        container.addView(input)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("New Folder")
+            .setView(container)
+            .setPositiveButton("Create") { _, _ ->
+                val raw = input.text?.toString()?.trim().orEmpty()
+                if (DeckRepository.isReservedFolderName(raw)) {
+                    Toast.makeText(this, "Please choose a different folder name.", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val created = repo.addFolder(raw)
+                if (created != null) {
+                    refreshList()
+                    onCreated(created)
+                }
+            }
+            .setNegativeButton(R.string.btn_cancel, null)
+            .show()
+    }
+
+    private fun showFolderActionsDialog(folderName: String) {
+        val options = arrayOf("Rename Folder", "Delete Folder (keep sites)")
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Folder: $folderName")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> showRenameFolderDialog(folderName)
+                    1 -> confirmDeleteFolder(folderName)
+                }
+            }
+            .setNegativeButton(R.string.btn_cancel, null)
+            .show()
+    }
+
+    private fun showRenameFolderDialog(oldName: String) {
+        val container = FrameLayout(this)
+        val padH = (24 * resources.displayMetrics.density).toInt()
+        val padV = (12 * resources.displayMetrics.density).toInt()
+        container.setPadding(padH, padV, padH, padV)
+
+        val input = EditText(this).apply {
+            setText(oldName)
+            setSelection(oldName.length)
+            hint = getString(R.string.hint_folder)
+            setSingleLine(true)
+        }
+        container.addView(input)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Rename Folder")
+            .setView(container)
+            .setPositiveButton("Save") { _, _ ->
+                val newName = input.text?.toString()?.trim().orEmpty()
+                if (repo.renameFolder(oldName, newName)) {
+                    if ((currentFilter as? FolderFilter.Named)?.name.equals(oldName, ignoreCase = true)) {
+                        currentFilter = FolderFilter.Named(newName)
+                    }
+                    refreshList()
+                } else {
+                    Toast.makeText(this, "Name is reserved or already exists.", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton(R.string.btn_cancel, null)
+            .show()
+    }
+
+    private fun confirmDeleteFolder(folderName: String) {
+        val count = repo.getAllDecks().count { it.category.equals(folderName, ignoreCase = true) }
+        val detail = if (count > 0) {
+            "$count saved site(s) will be moved to Uncategorized. No downloaded files will be deleted."
+        } else {
+            "This empty folder will be removed."
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Delete folder \"$folderName\"?")
+            .setMessage(detail)
+            .setPositiveButton(R.string.btn_delete) { _, _ ->
+                repo.deleteFolder(folderName)
+                if ((currentFilter as? FolderFilter.Named)?.name.equals(folderName, ignoreCase = true)) {
+                    currentFilter = FolderFilter.All
+                }
+                refreshList()
+            }
+            .setNegativeButton(R.string.btn_cancel, null)
+            .show()
+    }
+
+    private fun showMoveToFolderDialog(deck: SavedDeck) {
+        val folders = repo.getFolders()
+        val uncatLabel = getString(R.string.folder_uncategorized)
+        val labels = (listOf(uncatLabel) + folders).toTypedArray()
+        val checkedIdx = if (deck.category.isBlank()) {
+            0
+        } else {
+            val found = folders.indexOfFirst { it.equals(deck.category, ignoreCase = true) }
+            if (found >= 0) found + 1 else 0
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Move \"${deck.title}\" to Folder")
+            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                val targetCategory = if (which == 0) "" else folders[which - 1]
+                repo.setDeckCategory(deck.id, targetCategory)
+                refreshList()
+                val label = targetCategory.ifBlank { uncatLabel }
+                Toast.makeText(this, "Moved to $label", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+            .setNeutralButton("+ New Folder") { _, _ ->
+                showCreateFolderDialog { created ->
+                    repo.setDeckCategory(deck.id, created)
+                    refreshList()
+                    Toast.makeText(this, "Moved to $created", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton(R.string.btn_cancel, null)
+            .show()
     }
 
     private fun showAddDeckDialog(prefillUrl: String?) {
         val dialogBinding = DialogAddDeckBinding.inflate(LayoutInflater.from(this))
         if (!prefillUrl.isNullOrBlank()) {
             dialogBinding.etUrl.setText(prefillUrl)
+        }
+
+        val uncatLabel = getString(R.string.folder_uncategorized)
+        val newFolderOption = "+ New Folder…"
+        var selectedCategory = (currentFilter as? FolderFilter.Named)?.name.orEmpty()
+        var currentOptions: List<String> = emptyList()
+
+        fun populateFolderDropdown() {
+            currentOptions = listOf(uncatLabel) + repo.getFolders() + newFolderOption
+            val dropdownAdapter = ArrayAdapter(
+                this,
+                android.R.layout.simple_dropdown_item_1line,
+                currentOptions
+            )
+            dialogBinding.actvFolder.setAdapter(dropdownAdapter)
+            dialogBinding.actvFolder.setText(
+                selectedCategory.ifBlank { uncatLabel },
+                false
+            )
+        }
+
+        populateFolderDropdown()
+        dialogBinding.actvFolder.setOnItemClickListener { _, _, position, _ ->
+            when {
+                position == 0 -> {
+                    selectedCategory = ""
+                }
+
+                position == currentOptions.lastIndex -> {
+                    dialogBinding.actvFolder.setText(
+                        selectedCategory.ifBlank { uncatLabel },
+                        false
+                    )
+                    showCreateFolderDialog { created ->
+                        selectedCategory = created
+                        populateFolderDropdown()
+                    }
+                }
+
+                else -> {
+                    selectedCategory = currentOptions[position]
+                }
+            }
         }
 
         MaterialAlertDialogBuilder(this)
@@ -355,7 +651,13 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "Please enter a valid URL.", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
-                DeckDownloadService.start(this, url, name, includeExt)
+                DeckDownloadService.start(
+                    context = this,
+                    url = url,
+                    title = name,
+                    includeExternal = includeExt,
+                    category = selectedCategory
+                )
             }
             .setNegativeButton(R.string.btn_cancel, null)
             .show()
@@ -366,15 +668,17 @@ class MainActivity : AppCompatActivity() {
         popup.menu.add(0, 1, 0, getString(R.string.btn_storage_info))
         popup.menu.add(0, 2, 1, getString(R.string.btn_optimize))
         popup.menu.add(0, 3, 2, getString(R.string.btn_share))
-        popup.menu.add(0, 4, 3, getString(R.string.btn_rename))
-        popup.menu.add(0, 5, 4, getString(R.string.btn_update))
-        popup.menu.add(0, 6, 5, getString(R.string.btn_delete))
+        popup.menu.add(0, 7, 3, getString(R.string.btn_move_folder))
+        popup.menu.add(0, 4, 4, getString(R.string.btn_rename))
+        popup.menu.add(0, 5, 5, getString(R.string.btn_update))
+        popup.menu.add(0, 6, 6, getString(R.string.btn_delete))
 
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> showStorageBreakdown(deck)
                 2 -> showOptimizeDialog(deck)
                 3 -> shareDeckViaQuickShare(deck)
+                7 -> showMoveToFolderDialog(deck)
                 4 -> showRenameDialog(deck)
                 5 -> confirmResync(deck)
                 6 -> confirmDelete(deck)
@@ -399,6 +703,9 @@ class MainActivity : AppCompatActivity() {
             val msg = buildString {
                 append("Total: ${DeckRepository.formatBytes(stats.totalBytes)} (${stats.totalFiles} files)\n")
                 append("Status: ${preset.label}\n")
+                if (deck.category.isNotBlank()) {
+                    append("Folder: ${deck.category}\n")
+                }
                 if (deck.originalBytes > stats.totalBytes && deck.originalBytes > 0L) {
                     val saved = deck.originalBytes - stats.totalBytes
                     val savedPct = ((saved * 100L) / deck.originalBytes).toInt()
@@ -432,7 +739,7 @@ class MainActivity : AppCompatActivity() {
             "\"${deck.title}\" is currently ${DeckRepository.formatBytes(deck.totalBytes)} (${deck.fileCount} files)."
 
         MaterialAlertDialogBuilder(this)
-            .setTitle("Optimize Offline Deck")
+            .setTitle("Optimize Offline Site")
             .setView(dlgBinding.root)
             .setPositiveButton("Start Optimization") { _, _ ->
                 val preset = when (dlgBinding.rgPreset.checkedRadioButtonId) {
@@ -488,23 +795,29 @@ class MainActivity : AppCompatActivity() {
                 startActivity(Intent.createChooser(shareIntent, "Share \"${deck.title}\" via Quick Share"))
             } catch (e: Exception) {
                 binding.cardProgress.visibility = View.GONE
-                DebugLogger.error("Share", "Failed to package deck", e)
+                DebugLogger.error("Share", "Failed to package site", e)
                 Toast.makeText(this@MainActivity, "Share failed: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
 
     private fun runImportDeck(uri: Uri) {
+        val defaultCategory = (currentFilter as? FolderFilter.Named)?.name.orEmpty()
         binding.cardProgress.visibility = View.VISIBLE
         binding.btnCancelDownload.visibility = View.GONE
-        binding.tvProgressTitle.text = "Importing Offline Deck..."
+        binding.tvProgressTitle.text = "Importing Offline Site..."
         binding.tvProgressDetail.text = "Extracting files..."
         binding.progressBar.isIndeterminate = true
 
         lifecycleScope.launch {
             try {
                 val imported = withContext(Dispatchers.IO) {
-                    DeckShareHelper.importDeckFromUri(this@MainActivity, repo, uri) { count ->
+                    DeckShareHelper.importDeckFromUri(
+                        context = this@MainActivity,
+                        repo = repo,
+                        uri = uri,
+                        defaultCategory = defaultCategory
+                    ) { count ->
                         runOnUiThread {
                             binding.tvProgressDetail.text = "Extracted $count files..."
                         }
@@ -538,7 +851,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(input)
 
         MaterialAlertDialogBuilder(this)
-            .setTitle("Rename Deck")
+            .setTitle("Rename Site")
             .setView(container)
             .setPositiveButton("Save") { _, _ ->
                 val newName = input.text?.toString()?.trim().orEmpty()
@@ -560,19 +873,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun confirmResync(deck: SavedDeck) {
         if (deck.sourceUrl.startsWith("local://")) {
-            Toast.makeText(this, "Imported decks have no remote URL to re-sync.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Imported sites have no remote URL to re-sync.", Toast.LENGTH_SHORT).show()
             return
         }
         MaterialAlertDialogBuilder(this)
             .setTitle("Re-sync \"${deck.title}\"?")
-            .setMessage("This will re-download the latest version of this web deck from the server.")
+            .setMessage("This will re-download the latest version from the server. Your existing offline copy stays safe if the download fails.")
             .setPositiveButton("Re-sync") { _, _ ->
                 DeckDownloadService.start(
                     context = this,
                     url = deck.sourceUrl,
                     title = deck.title,
                     includeExternal = deck.includeExternalMedia,
-                    existingDeckId = deck.id
+                    existingDeckId = deck.id,
+                    category = deck.category
                 )
             }
             .setNegativeButton(R.string.btn_cancel, null)

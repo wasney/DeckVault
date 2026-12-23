@@ -17,6 +17,21 @@
         android:padding="16dp">
 
         <TextView
+            android:id="@+id/tv_deck_category"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="6dp"
+            android:background="@drawable/bg_folder_badge"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="2dp"
+            android:textColor="@color/brand_on_container"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <TextView
             android:id="@+id/tv_deck_title"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

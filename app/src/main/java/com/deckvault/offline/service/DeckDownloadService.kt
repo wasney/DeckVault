@@ -81,7 +81,8 @@ class DeckDownloadService : Service() {
         val url: String,
         val customTitle: String?,
         val includeExternal: Boolean,
-        val isResync: Boolean
+        val isResync: Boolean,
+        val category: String = ""
     ) {
         val displayTitle: String
             get() = customTitle?.takeIf { it.isNotBlank() } ?: deriveShortLabel(url)
@@ -89,7 +90,7 @@ class DeckDownloadService : Service() {
         private fun deriveShortLabel(rawUrl: String): String {
             val cleaned = rawUrl.substringBefore('?').substringBefore('#').trimEnd('/')
             val parts = cleaned.split('/').filter { it.isNotBlank() && !it.equals("index.html", true) }
-            val last = parts.lastOrNull() ?: "Web Deck"
+            val last = parts.lastOrNull() ?: "Website"
             return last.replace("_", " ").replace("-", " ").take(40)
         }
     }
@@ -139,6 +140,7 @@ class DeckDownloadService : Service() {
                 val title = intent.getStringExtra(EXTRA_TITLE)
                 val includeExt = intent.getBooleanExtra(EXTRA_INCLUDE_EXTERNAL, true)
                 val existingId = intent.getStringExtra(EXTRA_DECK_ID)
+                val category = intent.getStringExtra(EXTRA_CATEGORY)?.trim().orEmpty()
 
                 // Always satisfy Android's startForegroundService() contract immediately
                 val runningNow = synchronized(queueLock) { activeTask != null }
@@ -155,7 +157,8 @@ class DeckDownloadService : Service() {
                         url = url,
                         customTitle = title,
                         includeExternal = includeExt,
-                        isResync = existingId != null
+                        isResync = existingId != null,
+                        category = category
                     )
                 )
             }
@@ -256,12 +259,23 @@ class DeckDownloadService : Service() {
                     1
                 )
 
+                val existing = if (task.isResync) repo.getDeckById(task.deckId) else null
+                val rawCategory = task.category.ifBlank { existing?.category.orEmpty() }
+                val resolvedCategory = if (rawCategory.isNotBlank() && !DeckRepository.isReservedFolderName(rawCategory)) {
+                    repo.addFolder(rawCategory) ?: ""
+                } else {
+                    ""
+                }
+                val effectiveTitle = task.customTitle?.takeIf { it.isNotBlank() }
+                    ?: existing?.title?.takeIf { task.isResync && it.isNotBlank() }
+
                 val saved = crawler.crawlDeck(
                     deckId = task.deckId,
                     sourceUrlString = task.url,
-                    customTitle = task.customTitle,
+                    customTitle = effectiveTitle,
                     includeExternalMedia = task.includeExternal,
-                    outputDir = repo.getDeckDir(task.deckId)
+                    outputDir = repo.getDeckDir(task.deckId),
+                    category = resolvedCategory
                 ) { progress ->
                     val qNow = synchronized(queueLock) { pendingQueue.size }
                     val sizeStr = DeckRepository.formatBytes(progress.downloadedBytes)
@@ -282,7 +296,7 @@ class DeckDownloadService : Service() {
                     )
                 }
 
-                var finalDeck = saved
+                var finalDeck = saved.copy(category = resolvedCategory)
                 val defaultPreset = CompressionPreset.fromId(
                     AppUpdatePrefs.getDefaultCompressionPresetId(applicationContext)
                 )
@@ -310,11 +324,12 @@ class DeckDownloadService : Service() {
                             prog.totalSteps
                         )
                     }
-                    finalDeck = saved.copy(
+                    finalDeck = finalDeck.copy(
                         fileCount = optResult.fileCount,
                         totalBytes = optResult.bytesAfter,
                         optimizationPreset = defaultPreset.id,
-                        originalBytes = optResult.bytesBefore
+                        originalBytes = optResult.bytesBefore,
+                        category = resolvedCategory
                     )
                 }
 
@@ -388,7 +403,7 @@ class DeckDownloadService : Service() {
         val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Offline Deck Downloads",
+            "Offline Website Downloads",
             NotificationManager.IMPORTANCE_LOW
         )
         manager.createNotificationChannel(channel)
@@ -397,7 +412,7 @@ class DeckDownloadService : Service() {
     private fun buildNotification(text: String, current: Int, max: Int): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("DeckVault Offline Capture")
+            .setContentTitle("SiteVault Offline Cloner")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOngoing(true)
@@ -428,13 +443,15 @@ class DeckDownloadService : Service() {
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_INCLUDE_EXTERNAL = "extra_include_external"
         const val EXTRA_DECK_ID = "extra_deck_id"
+        const val EXTRA_CATEGORY = "extra_category"
 
         fun start(
             context: Context,
             url: String,
             title: String?,
             includeExternal: Boolean,
-            existingDeckId: String? = null
+            existingDeckId: String? = null,
+            category: String = ""
         ) {
             val intent = Intent(context, DeckDownloadService::class.java).apply {
                 action = ACTION_START
@@ -442,6 +459,7 @@ class DeckDownloadService : Service() {
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_INCLUDE_EXTERNAL, includeExternal)
                 if (existingDeckId != null) putExtra(EXTRA_DECK_ID, existingDeckId)
+                if (category.isNotBlank()) putExtra(EXTRA_CATEGORY, category.trim())
             }
             context.startForegroundService(intent)
         }

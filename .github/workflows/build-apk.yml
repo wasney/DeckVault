@@ -1,11 +1,18 @@
-name: Build & Release DeckVault APK
+name: Build & Release SiteVault APK
 
 on:
   push:
     branches: [ main, master ]
-    paths:
-      - '**.zip'
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish GitHub Release for this version'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -17,145 +24,34 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-
-      - name: Unpack ZIP into repo root & remove archive
-        id: unpack
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            CHANGED_ZIPS=$(git diff-tree --no-commit-id --name-only -r --root --diff-filter=AM "${{ github.sha }}" | grep -iE '\.zip$' || true)
-            if [ -z "$CHANGED_ZIPS" ]; then
-              echo "No added or modified .zip files in this commit. Skipping build."
-              echo "should_build=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "Detected uploaded .zip archive(s):"
-            echo "$CHANGED_ZIPS"
-          fi
-
-          LATEST_ZIP=$(python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          zips = []
-          for p in Path('.').rglob('*.zip'):
-              parts = p.parts
-              if '.git' in parts or len(parts) > 2:
-                  continue
-              m = re.search(r'v?(\d+(?:\.\d+)+)(?:-([0-9A-Za-z.-]+))?', p.stem)
-              if not m:
-                  key = ((0,), 0, ())
-              else:
-                  nums = tuple(int(x) for x in m.group(1).split('.'))
-                  pre = m.group(2)
-                  if pre is None:
-                      key = (nums, 1, ())
-                  else:
-                      pre_parts = tuple(
-                          (0, int(tok)) if tok.isdigit() else (1, tok.lower())
-                          for tok in re.split(r'[.-]', pre)
-                      )
-                      key = (nums, 0, pre_parts)
-              zips.append((key, p.as_posix()))
-
-          if zips:
-              zips.sort(key=lambda item: item[0])
-              print(zips[-1][1])
-          PY
-          )
-
-          if [ -n "$LATEST_ZIP" ]; then
-            echo "Unpacking $LATEST_ZIP into repository root..."
-            rm -rf _unpack_tmp
-            mkdir -p _unpack_tmp
-            unzip -oq "$LATEST_ZIP" -d _unpack_tmp
-
-            SETTINGS_FILE=$(find _unpack_tmp -maxdepth 4 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1)
-            if [ -z "$SETTINGS_FILE" ]; then
-              echo "::error::Could not find settings.gradle.kts inside $LATEST_ZIP."
-              exit 1
-            fi
-
-            SRC_ROOT=$(dirname "$SETTINGS_FILE")
-
-            # Remove previous unpacked project files cleanly while preserving .git, .github, and any root keystore
-            rm -rf app gradle build.gradle build.gradle.kts settings.gradle settings.gradle.kts gradle.properties gradlew gradlew.bat RELEASE_NOTES.md
-
-            # Copy all unpacked project files into repository root, excluding .github (GITHUB_TOKEN cannot push workflow edits)
-            python3 - "$SRC_ROOT" <<'PY'
-          import shutil, sys
-          from pathlib import Path
-
-          src_root = Path(sys.argv[1])
-          dst_root = Path('.')
-          for item in src_root.iterdir():
-              if item.name in {'.git', '.github', '__MACOSX'}:
-                  continue
-              target = dst_root / item.name
-              if item.is_dir():
-                  if target.exists():
-                      shutil.rmtree(target)
-                  shutil.copytree(item, target)
-              else:
-                  shutil.copy2(item, target)
-          PY
-
-            rm -rf _unpack_tmp
-
-            # Preserve persistent repo-root keystore if present
-            if [ -f "./deckvault.jks" ]; then
-              cp "./deckvault.jks" "./app/deckvault.jks"
-            fi
-
-            # Delete uploaded .zip archive(s) from root and uploads/
-            find . -maxdepth 2 -type f -name '*.zip' -not -path './.git/*' -delete
-
-            # Commit unpacked source files and .zip deletion back to branch
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add -A
-            if ! git diff --cached --quiet; then
-              VER_TAG=$(grep -Eo 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' app/build.gradle.kts | head -n 1 | cut -d'"' -f2 || echo "update")
-              git commit -m "Unpack DeckVault v${VER_TAG} & remove archive [skip ci]"
-              git push
-              echo "Pushed unpacked files and removed .zip from repository."
-            fi
-          elif [ ! -f "settings.gradle.kts" ] && [ ! -f "settings.gradle" ]; then
-            echo "::error::No .zip archive or Gradle project found in repository root."
-            exit 1
-          fi
-
-          VERSION_NAME=$(grep -Eo 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' app/build.gradle.kts | head -n 1 | cut -d'"' -f2)
-          if [ -z "$VERSION_NAME" ]; then
-            VERSION_NAME="unknown"
-          fi
-
-          echo "Ready to build Release APK for version: $VERSION_NAME"
-          echo "should_build=true" >> "$GITHUB_OUTPUT"
-          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 17
-        if: steps.unpack.outputs.should_build == 'true'
         uses: actions/setup-java@v5
         with:
           java-version: '17'
           distribution: 'temurin'
 
       - name: Set up Gradle
-        if: steps.unpack.outputs.should_build == 'true'
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
 
-      - name: Build Signed Release APK
-        if: steps.unpack.outputs.should_build == 'true'
-        run: gradle assembleRelease --no-daemon --stacktrace
+      - name: Read app version
+        id: meta
+        shell: bash
+        run: |
+          VERSION_NAME=$(grep -Eo 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' app/build.gradle.kts | head -n 1 | cut -d'"' -f2)
+          if [ -z "$VERSION_NAME" ]; then
+            echo "::error::Could not determine versionName from app/build.gradle.kts"
+            exit 1
+          fi
+          chmod +x gradlew
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "Building SiteVault v$VERSION_NAME"
+
+      - name: Run Unit Tests, Lint & Signed Release APK Build
+        run: ./gradlew testDebugUnitTest lintDebug assembleRelease --no-daemon --stacktrace
 
       - name: Generate APK SHA-256 Checksum
         id: pkg
-        if: steps.unpack.outputs.should_build == 'true'
         shell: bash
         run: |
           APK_DIR="app/build/outputs/apk/release"
@@ -170,10 +66,9 @@ jobs:
           cat "${APK_FILE}.sha256"
 
       - name: Upload APK artifact
-        if: steps.unpack.outputs.should_build == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: DeckVault-v${{ steps.unpack.outputs.version_name }}-apk
+          name: SiteVault-v${{ steps.meta.outputs.version_name }}-apk
           path: |
             ${{ steps.pkg.outputs.apk_path }}
             ${{ steps.pkg.outputs.sha_path }}
@@ -181,45 +76,48 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: steps.unpack.outputs.should_build == 'true'
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          VERSION="${{ steps.unpack.outputs.version_name }}"
+          VERSION="${{ steps.meta.outputs.version_name }}"
           TAG="v${VERSION}"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
           APK_PATH="${{ steps.pkg.outputs.apk_path }}"
           SHA_PATH="${{ steps.pkg.outputs.sha_path }}"
 
           NOTES_FILE="RELEASE_NOTES.md"
           if [ ! -f "$NOTES_FILE" ]; then
             NOTES_FILE="_generated_notes.md"
-            printf "### DeckVault %s\n\nAutomated APK build for version %s.\n" "$TAG" "$VERSION" > "$NOTES_FILE"
+            printf "### SiteVault %s\n\nAutomated APK build for version %s.\n" "$TAG" "$VERSION" > "$NOTES_FILE"
           fi
 
           IS_PRE=false
-          if echo "$VERSION" | grep -qiE '(-pre|-alpha|-beta|-rc)'; then
+          if echo "$TAG" | grep -qiE '(-pre|-alpha|-beta|-rc)'; then
             IS_PRE=true
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Updating existing release $TAG (prerelease=$IS_PRE)..."
             if [ "$IS_PRE" = true ]; then
-              gh release edit "$TAG" --title "DeckVault $TAG (Beta)" --notes-file "$NOTES_FILE" --prerelease
+              gh release edit "$TAG" --title "SiteVault $TAG (Beta)" --notes-file "$NOTES_FILE" --prerelease
             else
-              gh release edit "$TAG" --title "DeckVault $TAG" --notes-file "$NOTES_FILE" --prerelease=false
+              gh release edit "$TAG" --title "SiteVault $TAG" --notes-file "$NOTES_FILE" --prerelease=false
             fi
             gh release upload "$TAG" "$APK_PATH" "$SHA_PATH" --clobber
           else
             echo "Creating new release $TAG (prerelease=$IS_PRE)..."
             if [ "$IS_PRE" = true ]; then
               gh release create "$TAG" "$APK_PATH" "$SHA_PATH" \
-                --title "DeckVault $TAG (Beta)" \
+                --title "SiteVault $TAG (Beta)" \
                 --notes-file "$NOTES_FILE" \
                 --prerelease
             else
               gh release create "$TAG" "$APK_PATH" "$SHA_PATH" \
-                --title "DeckVault $TAG" \
+                --title "SiteVault $TAG" \
                 --notes-file "$NOTES_FILE"
             fi
           fi

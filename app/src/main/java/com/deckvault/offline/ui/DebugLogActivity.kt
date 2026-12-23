@@ -31,7 +31,7 @@ class DebugLogActivity : AppCompatActivity() {
         binding.btnCopyLogs.setOnClickListener {
             val text = DebugLogger.getLogsText()
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("DeckVault Debug Log", text))
+            cm.setPrimaryClip(ClipData.newPlainText("SiteVault Debug Log", text))
             Toast.makeText(this, "Debug log copied to clipboard.", Toast.LENGTH_SHORT).show()
         }
         binding.btnClearLogs.setOnClickListener {

@@ -227,7 +227,8 @@ class DeckOptimizationService : Service() {
                 savedAtMillis = System.currentTimeMillis(),
                 includeExternalMedia = sourceDeck.includeExternalMedia,
                 optimizationPreset = task.preset.id,
-                originalBytes = baselineOriginal
+                originalBytes = baselineOriginal,
+                category = sourceDeck.category
             )
             repo.upsertDeck(updatedDeck)
 
@@ -275,7 +276,7 @@ class DeckOptimizationService : Service() {
         val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Offline Deck Optimization",
+            "Offline Site Optimization",
             NotificationManager.IMPORTANCE_LOW
         )
         manager.createNotificationChannel(channel)
@@ -284,7 +285,7 @@ class DeckOptimizationService : Service() {
     private fun buildNotification(text: String, current: Int, max: Int): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("DeckVault Storage Optimizer")
+            .setContentTitle("SiteVault Storage Optimizer")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOngoing(true)

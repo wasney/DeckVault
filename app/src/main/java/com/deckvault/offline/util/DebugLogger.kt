@@ -3,8 +3,8 @@ package com.deckvault.offline.util
 import android.content.Context
 import android.util.Log
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 object DebugLogger {
@@ -14,7 +14,7 @@ object DebugLogger {
     private val lines = ArrayDeque<String>(MAX_LINES)
     private var logFile: File? = null
     private var crashHandlerInstalled = false
-    private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    private val timeFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.US)
 
     fun init(context: Context) {
         synchronized(lock) {
@@ -44,8 +44,8 @@ object DebugLogger {
     }
 
     fun log(tag: String, message: String) {
-        val entry = "[${timeFmt.format(Date())}] [$tag] $message"
-        Log.d("DeckVault/$tag", message)
+        val entry = "[${LocalTime.now().format(timeFmt)}] [$tag] $message"
+        runCatching { Log.d("SiteVault/$tag", message) }
         synchronized(lock) {
             if (lines.size >= MAX_LINES) lines.removeFirst()
             lines.addLast(entry)

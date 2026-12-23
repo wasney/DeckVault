@@ -190,6 +190,7 @@ class DeckOptimizer(private val context: Context) {
                 val name = f.name.lowercase()
                 !name.endsWith(".gz") &&
                     name != "deckvault-manifest.json" &&
+                    name != "sitevault-manifest.json" &&
                     f.extension.lowercase() in textExts &&
                     f.length() >= 1024L
             }

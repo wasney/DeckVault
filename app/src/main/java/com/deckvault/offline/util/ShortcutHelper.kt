@@ -64,7 +64,7 @@ object ShortcutHelper {
         val initials = when {
             words.size >= 2 -> "${words[0].first()}${words[1].first()}".uppercase()
             words.size == 1 -> words[0].take(2).uppercase()
-            else -> "DV"
+            else -> "SV"
         }
 
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

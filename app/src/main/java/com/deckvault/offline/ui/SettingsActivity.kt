@@ -68,7 +68,7 @@ class SettingsActivity : AppCompatActivity() {
         // About info
         val channelLabel = if (isBetaBuild) " [Beta]" else " [Official]"
         binding.tvAboutVersion.text =
-            "DeckVault v${BuildConfig.VERSION_NAME}$channelLabel (Build ${BuildConfig.VERSION_CODE})"
+            "SiteVault v${BuildConfig.VERSION_NAME}$channelLabel (Build ${BuildConfig.VERSION_CODE})"
         binding.tvUpdateStatus.text =
             "Installed: v${BuildConfig.VERSION_NAME} • Tap below to check GitHub Releases."
 
@@ -118,18 +118,18 @@ class SettingsActivity : AppCompatActivity() {
         }
         val targets = if (uncompressed.isNotEmpty()) uncompressed else repo.getAllDecks()
         if (targets.isEmpty()) {
-            Toast.makeText(this, "No saved decks to optimize yet.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "No saved sites to optimize yet.", Toast.LENGTH_SHORT).show()
             return
         }
 
         val dlgBinding = DialogOptimizeDeckBinding.inflate(LayoutInflater.from(this))
         val totalBytes = targets.sumOf { it.totalBytes }
         dlgBinding.tvOptimizeSummary.text =
-            "Ready to optimize ${targets.size} deck(s) totaling ${DeckRepository.formatBytes(totalBytes)}. " +
-                "Each deck stays self-contained in its own folder."
+            "Ready to optimize ${targets.size} site(s) totaling ${DeckRepository.formatBytes(totalBytes)}. " +
+                "Each site stays self-contained in its own folder."
 
         MaterialAlertDialogBuilder(this)
-            .setTitle("Optimize Existing Decks")
+            .setTitle("Optimize Existing Sites")
             .setView(dlgBinding.root)
             .setPositiveButton("Start Batch") { _, _ ->
                 val preset = when (dlgBinding.rgPreset.checkedRadioButtonId) {
@@ -144,7 +144,7 @@ class SettingsActivity : AppCompatActivity() {
                     preset = preset,
                     createCopy = keepCopy
                 )
-                Toast.makeText(this, "Started optimizing ${targets.size} deck(s) in background.", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Started optimizing ${targets.size} site(s) in background.", Toast.LENGTH_LONG).show()
                 finish()
             }
             .setNegativeButton(R.string.btn_cancel, null)
@@ -173,7 +173,7 @@ class SettingsActivity : AppCompatActivity() {
                     binding.updateProgressBar.visibility = View.GONE
                     val suffix = if (result.latestTag != null) " (Latest in channel: ${result.latestTag})" else ""
                     binding.tvUpdateStatus.text = "You're up to date on v${result.currentVersion}$suffix."
-                    Toast.makeText(this@SettingsActivity, "DeckVault is up to date.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@SettingsActivity, "SiteVault is up to date.", Toast.LENGTH_SHORT).show()
                 }
 
                 is UpdateCheckResult.Error -> {

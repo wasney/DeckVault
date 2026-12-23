@@ -13,7 +13,8 @@ data class SavedDeck(
     val savedAtMillis: Long,
     val includeExternalMedia: Boolean = true,
     val optimizationPreset: String = "original",
-    val originalBytes: Long = 0L
+    val originalBytes: Long = 0L,
+    val category: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -27,6 +28,7 @@ data class SavedDeck(
         put("includeExternalMedia", includeExternalMedia)
         put("optimizationPreset", optimizationPreset)
         put("originalBytes", originalBytes)
+        put("category", category)
     }
 
     companion object {
@@ -41,7 +43,8 @@ data class SavedDeck(
             savedAtMillis = obj.optLong("savedAtMillis", System.currentTimeMillis()),
             includeExternalMedia = obj.optBoolean("includeExternalMedia", true),
             optimizationPreset = obj.optString("optimizationPreset", "original"),
-            originalBytes = obj.optLong("originalBytes", 0L)
+            originalBytes = obj.optLong("originalBytes", 0L),
+            category = obj.optString("category", "").trim()
         )
     }
 }

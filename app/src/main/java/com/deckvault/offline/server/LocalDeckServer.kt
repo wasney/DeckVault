@@ -50,7 +50,7 @@ class LocalDeckServer(
         socket.reuseAddress = true
         serverSocket = socket
         running = true
-        val pool = Executors.newCachedThreadPool()
+        val pool = Executors.newFixedThreadPool(16)
         executor = pool
 
         val entryExists = File(deckDir, deck.entryFile).exists() || File(deckDir, "${deck.entryFile}.gz").exists()
@@ -141,7 +141,7 @@ class LocalDeckServer(
                 val rawPath = rawTarget.substringBefore('?')
                 val rawQuery = if (rawTarget.contains('?')) rawTarget.substringAfter('?') else null
                 val decodedPath = try {
-                    URLDecoder.decode(rawPath, "UTF-8")
+                    URLDecoder.decode(rawPath.replace("+", "%2B"), "UTF-8")
                 } catch (_: Exception) {
                     rawPath
                 }
@@ -151,7 +151,8 @@ class LocalDeckServer(
                     .ifEmpty { deck.entryFile }
 
                 val canonicalRoot = deckDir.canonicalFile
-                var fileToServe = resolveSafeFile(canonicalRoot, normalizedRel)
+                var effectiveRel = normalizedRel
+                var fileToServe = resolveSafeFile(canonicalRoot, effectiveRel)
                 if (fileToServe == null) {
                     DebugLogger.log("Server", "403 Forbidden: $normalizedRel")
                     sendSimpleResponse(out, 403, "Forbidden", "Forbidden")
@@ -159,7 +160,17 @@ class LocalDeckServer(
                 }
 
                 if (fileToServe.isDirectory) {
-                    fileToServe = File(fileToServe, "index.html")
+                    effectiveRel = if (effectiveRel.isEmpty()) {
+                        "index.html"
+                    } else {
+                        "${effectiveRel.trimEnd('/')}/index.html"
+                    }
+                    fileToServe = resolveSafeFile(canonicalRoot, effectiveRel)
+                    if (fileToServe == null) {
+                        DebugLogger.log("Server", "403 Forbidden: $effectiveRel")
+                        sendSimpleResponse(out, 403, "Forbidden", "Forbidden")
+                        return
+                    }
                 }
 
                 var isGzippedSidecar = false
@@ -167,8 +178,8 @@ class LocalDeckServer(
 
                 // Check transparent optimized sidecars: .webp for converted PNG/JPG, .gz for text/SVG
                 if (!fileToServe.exists()) {
-                    val webpSidecar = resolveSafeFile(canonicalRoot, "${normalizedRel}.webp")
-                    val gzSidecar = resolveSafeFile(canonicalRoot, "${normalizedRel}.gz")
+                    val webpSidecar = resolveSafeFile(canonicalRoot, "${effectiveRel}.webp")
+                    val gzSidecar = resolveSafeFile(canonicalRoot, "${effectiveRel}.gz")
                     when {
                         webpSidecar != null && webpSidecar.exists() && webpSidecar.isFile -> {
                             fileToServe = webpSidecar
@@ -177,15 +188,15 @@ class LocalDeckServer(
                         gzSidecar != null && gzSidecar.exists() && gzSidecar.isFile -> {
                             fileToServe = gzSidecar
                             isGzippedSidecar = true
-                            overrideMime = guessMimeType(normalizedRel)
+                            overrideMime = guessMimeType(effectiveRel)
                         }
                         !rawQuery.isNullOrBlank() -> {
                             val hash = rawQuery.hashCode().toUInt().toString(16)
-                            val dotIdx = normalizedRel.lastIndexOf('.')
-                            val hashedRel = if (dotIdx > normalizedRel.lastIndexOf('/')) {
-                                "${normalizedRel.substring(0, dotIdx)}_$hash${normalizedRel.substring(dotIdx)}"
+                            val dotIdx = effectiveRel.lastIndexOf('.')
+                            val hashedRel = if (dotIdx > effectiveRel.lastIndexOf('/')) {
+                                "${effectiveRel.substring(0, dotIdx)}_$hash${effectiveRel.substring(dotIdx)}"
                             } else {
-                                "${normalizedRel}_$hash"
+                                "${effectiveRel}_$hash"
                             }
                             val candidate = resolveSafeFile(canonicalRoot, hashedRel)
                             val candidateGz = resolveSafeFile(canonicalRoot, "${hashedRel}.gz")
@@ -199,7 +210,7 @@ class LocalDeckServer(
                                 candidateGz != null && candidateGz.exists() && candidateGz.isFile -> {
                                     fileToServe = candidateGz
                                     isGzippedSidecar = true
-                                    overrideMime = guessMimeType(normalizedRel)
+                                    overrideMime = guessMimeType(effectiveRel)
                                 }
                             }
                         }
@@ -207,26 +218,26 @@ class LocalDeckServer(
                 }
 
                 if (!fileToServe.exists() && catchUpEnabled) {
-                    if (tryCatchUpDownload(normalizedRel, fileToServe)) {
-                        DebugLogger.log("CatchUp", "Fetched missing asset: $normalizedRel")
+                    if (tryCatchUpDownload(effectiveRel, fileToServe)) {
+                        DebugLogger.log("CatchUp", "Fetched missing asset: $effectiveRel")
                         onAssetCaughtUp?.invoke()
                     }
                 }
 
                 if (!fileToServe.exists() || !fileToServe.isFile) {
-                    DebugLogger.log("Server", "404 Not Found: $normalizedRel")
-                    sendSimpleResponse(out, 404, "Not Found", "Not Found: $normalizedRel")
+                    DebugLogger.log("Server", "404 Not Found: $effectiveRel")
+                    sendSimpleResponse(out, 404, "Not Found", "Not Found: $effectiveRel")
                     return
                 }
 
                 val count = requestCounter.incrementAndGet()
-                if (count <= 10 || normalizedRel.endsWith(".html", true) || normalizedRel.endsWith(".mp4", true) || normalizedRel.endsWith(".pdf", true)) {
+                if (count <= 10 || effectiveRel.endsWith(".html", true) || effectiveRel.endsWith(".mp4", true) || effectiveRel.endsWith(".pdf", true)) {
                     val modeTag = when {
                         isGzippedSidecar -> " [gz]"
                         overrideMime == "image/webp" -> " [webp]"
                         else -> ""
                     }
-                    DebugLogger.log("Server", "200/206 $method /$normalizedRel$modeTag (${fileToServe.length()} B${if (rangeHeader != null) ", $rangeHeader" else ""})")
+                    DebugLogger.log("Server", "200/206 $method /$effectiveRel$modeTag (${fileToServe.length()} B${if (rangeHeader != null) ", $rangeHeader" else ""})")
                 }
 
                 val mime = overrideMime ?: guessMimeType(fileToServe.name)
@@ -245,7 +256,12 @@ class LocalDeckServer(
 
     private fun resolveSafeFile(canonicalRoot: File, relPath: String): File? {
         val candidate = File(canonicalRoot, relPath).canonicalFile
-        return if (candidate.path.startsWith(canonicalRoot.path)) candidate else null
+        val rootPrefix = canonicalRoot.path + File.separator
+        return if (candidate.path == canonicalRoot.path || candidate.path.startsWith(rootPrefix)) {
+            candidate
+        } else {
+            null
+        }
     }
 
     private fun tryCatchUpDownload(relPath: String, destination: File): Boolean {
@@ -258,6 +274,7 @@ class LocalDeckServer(
             "$base/$encodedRel"
         }
 
+        val tempFile = File(destination.parentFile ?: deckDir, "${destination.name}.part")
         return try {
             val req = Request.Builder().url(remoteUrl).build()
             catchUpClient.newCall(req).execute().use { resp ->
@@ -265,13 +282,19 @@ class LocalDeckServer(
                 val body = resp.body ?: return false
                 destination.parentFile?.mkdirs()
                 body.byteStream().use { input ->
-                    destination.outputStream().use { output ->
+                    tempFile.outputStream().use { output ->
                         input.copyTo(output)
                     }
+                }
+                if (destination.exists()) destination.delete()
+                if (!tempFile.renameTo(destination)) {
+                    tempFile.delete()
+                    return false
                 }
                 true
             }
         } catch (_: Exception) {
+            tempFile.delete()
             false
         }
     }
@@ -325,20 +348,65 @@ class LocalDeckServer(
     private fun serveFile(out: OutputStream, file: File, mime: String, headOnly: Boolean, rangeHeader: String?) {
         val totalLength = file.length()
 
-        if (rangeHeader != null && rangeHeader.startsWith("bytes=") && totalLength > 0) {
-            val rangeSpec = rangeHeader.removePrefix("bytes=").substringBefore(",")
-            val bounds = rangeSpec.split("-")
-            val start = bounds.getOrNull(0)?.toLongOrNull() ?: 0L
-            val end = bounds.getOrNull(1)?.toLongOrNull()?.coerceAtMost(totalLength - 1) ?: (totalLength - 1)
+        if (rangeHeader != null && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+            if (totalLength == 0L) {
+                sendRangeNotSatisfiable(out, totalLength)
+                return
+            }
+            val rangeSpec = rangeHeader.substringAfter("=").substringBefore(",").trim()
+            val bounds = rangeSpec.split("-", limit = 2)
+            if (bounds.size != 2) {
+                sendRangeNotSatisfiable(out, totalLength)
+                return
+            }
+            val startStr = bounds[0].trim()
+            val endStr = bounds[1].trim()
+            val start: Long
+            val end: Long
+            when {
+                startStr.isEmpty() && endStr.isNotEmpty() -> {
+                    val suffixLen = endStr.toLongOrNull()
+                    if (suffixLen == null || suffixLen <= 0L) {
+                        sendRangeNotSatisfiable(out, totalLength)
+                        return
+                    }
+                    start = (totalLength - suffixLen).coerceAtLeast(0L)
+                    end = totalLength - 1
+                }
+                startStr.isNotEmpty() && endStr.isEmpty() -> {
+                    start = startStr.toLongOrNull() ?: run {
+                        sendRangeNotSatisfiable(out, totalLength)
+                        return
+                    }
+                    if (start < 0L) {
+                        sendRangeNotSatisfiable(out, totalLength)
+                        return
+                    }
+                    end = totalLength - 1
+                }
+                startStr.isNotEmpty() && endStr.isNotEmpty() -> {
+                    start = startStr.toLongOrNull() ?: run {
+                        sendRangeNotSatisfiable(out, totalLength)
+                        return
+                    }
+                    val parsedEnd = endStr.toLongOrNull() ?: run {
+                        sendRangeNotSatisfiable(out, totalLength)
+                        return
+                    }
+                    if (start < 0L || parsedEnd < 0L) {
+                        sendRangeNotSatisfiable(out, totalLength)
+                        return
+                    }
+                    end = parsedEnd.coerceAtMost(totalLength - 1)
+                }
+                else -> {
+                    sendRangeNotSatisfiable(out, totalLength)
+                    return
+                }
+            }
 
             if (start >= totalLength || start > end) {
-                val headers = buildString {
-                    append("HTTP/1.1 416 Range Not Satisfiable\r\n")
-                    append("Content-Range: bytes */$totalLength\r\n")
-                    append("Connection: close\r\n\r\n")
-                }
-                out.write(headers.toByteArray())
-                out.flush()
+                sendRangeNotSatisfiable(out, totalLength)
                 return
             }
 
@@ -395,6 +463,16 @@ class LocalDeckServer(
         out.flush()
     }
 
+    private fun sendRangeNotSatisfiable(out: OutputStream, totalLength: Long) {
+        val headers = buildString {
+            append("HTTP/1.1 416 Range Not Satisfiable\r\n")
+            append("Content-Range: bytes */$totalLength\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        out.write(headers.toByteArray())
+        out.flush()
+    }
+
     private fun sendSimpleResponse(out: OutputStream, code: Int, reason: String, body: String) {
         val bytes = body.toByteArray(Charsets.UTF_8)
         val headers = buildString {
@@ -413,21 +491,31 @@ class LocalDeckServer(
         return when (cleanName.substringAfterLast('.', "").lowercase()) {
             "html", "htm" -> "text/html; charset=utf-8"
             "css" -> "text/css; charset=utf-8"
-            "js", "mjs" -> "application/javascript; charset=utf-8"
+            "js", "mjs", "cjs" -> "application/javascript; charset=utf-8"
             "json" -> "application/json; charset=utf-8"
+            "webmanifest" -> "application/manifest+json"
+            "txt" -> "text/plain; charset=utf-8"
+            "csv" -> "text/csv; charset=utf-8"
+            "wasm" -> "application/wasm"
+            "swf" -> "application/x-shockwave-flash"
             "svg" -> "image/svg+xml"
             "png" -> "image/png"
             "jpg", "jpeg" -> "image/jpeg"
             "gif" -> "image/gif"
             "webp" -> "image/webp"
             "avif" -> "image/avif"
+            "bmp" -> "image/bmp"
             "ico" -> "image/x-icon"
             "mp4", "m4v" -> "video/mp4"
             "webm" -> "video/webm"
             "mov" -> "video/quicktime"
+            "ogv" -> "video/ogg"
             "mp3" -> "audio/mpeg"
             "wav" -> "audio/wav"
             "ogg" -> "audio/ogg"
+            "opus" -> "audio/opus"
+            "flac" -> "audio/flac"
+            "aac" -> "audio/aac"
             "m4a" -> "audio/mp4"
             "pdf" -> "application/pdf"
             "woff" -> "font/woff"

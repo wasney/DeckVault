@@ -31,22 +31,20 @@ data class CrawlProgress(
     val downloadedBytes: Long
 )
 
-class DeckCrawler {
-
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+class DeckCrawler(
+    private val client: OkHttpClient = defaultClient
+) {
 
     private val userAgent =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
 
     private val mediaAndDocExtensions = setOf(
         "png", "jpg", "jpeg", "gif", "svg", "webp", "avif", "ico", "bmp",
-        "mp4", "webm", "m4v", "mov", "ogv", "mp3", "wav", "ogg", "m4a",
-        "pdf", "woff", "woff2", "ttf", "otf", "eot", "css", "js", "json", "xml", "vtt"
+        "mp4", "webm", "m4v", "mov", "ogv", "mp3", "wav", "ogg", "m4a", "opus", "flac", "aac",
+        "pdf", "woff", "woff2", "ttf", "otf", "eot",
+        "css", "js", "mjs", "cjs", "json", "xml", "vtt", "webmanifest", "txt", "csv",
+        "swf", "wasm", "data", "unityweb", "pck", "bin",
+        "atlas", "fnt", "plist", "tmx", "tsx", "glsl", "vert", "frag"
     )
 
     private val htmlExtensions = setOf("html", "htm", "xhtml")
@@ -64,6 +62,8 @@ class DeckCrawler {
         "onclick", "ontouchend", "data-click", "data-action"
     )
 
+    private val flashParamNames = setOf("movie", "src", "file", "swf")
+
     private val genericErrorTitles = setOf(
         "error", "error page", "404", "404 not found", "not found", "page not found", "access denied", "forbidden"
     )
@@ -72,12 +72,12 @@ class DeckCrawler {
     private val cssImportRegex = Regex("""@import\s+(?:url\(\s*)?['"]([^'"]+)['"]\s*\)?""", RegexOption.IGNORE_CASE)
 
     private val jsAssetPathRegex = Regex(
-        """['"]((?:https?://|\.\./|\./|/|assets/|images/|media/|video/|videos/|audio/|css/|js/|fonts/|pdfs?/)[^'"\s<>{}*\\]{1,260}\.(?:png|jpe?g|gif|svg|webp|avif|ico|mp4|webm|m4v|mp3|wav|ogg|m4a|pdf|woff2?|ttf|otf|eot|css|js|json|html?|vtt)(?:\?[^'"\s]*)?)['"]""",
+        """['"]((?:https?://|\.\./|\./|/|assets/|images/|media/|video/|videos/|audio/|css/|js/|fonts/|pdfs?/)[^'"\s<>{}*\\]{1,260}\.(?:png|jpe?g|gif|svg|webp|avif|ico|mp4|webm|m4v|mp3|wav|ogg|m4a|opus|flac|aac|pdf|woff2?|ttf|otf|eot|css|js|mjs|json|html?|vtt|swf|wasm|data|unityweb|pck|bin|webmanifest|txt|csv)(?:\?[^'"\s]*)?)['"]""",
         RegexOption.IGNORE_CASE
     )
 
     private val jsSimpleMediaRegex = Regex(
-        """['"]([a-zA-Z0-9_\-/ .%]+\.(?:png|jpe?g|gif|svg|webp|mp4|webm|mp3|pdf|woff2?|css|js|json))['"]""",
+        """['"]([a-zA-Z0-9_\-/ .%]+\.(?:png|jpe?g|gif|svg|webp|mp4|webm|mp3|pdf|woff2?|css|js|mjs|json|swf|wasm|data|unityweb|pck|bin|webmanifest|opus|flac|aac|txt|csv))['"]""",
         RegexOption.IGNORE_CASE
     )
 
@@ -87,14 +87,18 @@ class DeckCrawler {
         customTitle: String?,
         includeExternalMedia: Boolean,
         outputDir: File,
+        category: String = "",
         onProgress: (CrawlProgress) -> Unit
     ): SavedDeck {
         val startUrl = normalizeUrl(sourceUrlString)
             ?: throw IllegalArgumentException("Invalid URL. Make sure it starts with http:// or https://")
 
         val baseDirUrl = computeBaseDirUrl(startUrl)
-        if (outputDir.exists()) outputDir.deleteRecursively()
-        outputDir.mkdirs()
+        val parentDir = outputDir.parentFile ?: File(".")
+        if (!parentDir.exists()) parentDir.mkdirs()
+        val stagingDir = File(parentDir, "${outputDir.name}.staging_${System.nanoTime()}")
+        if (stagingDir.exists()) stagingDir.deleteRecursively()
+        stagingDir.mkdirs()
 
         DebugLogger.log("Crawler", "Starting crawl id=$deckId url=$startUrl base=$baseDirUrl")
 
@@ -116,115 +120,94 @@ class DeckCrawler {
         val semaphore = Semaphore(6)
         val maxFiles = 5000
 
-        onProgress(CrawlProgress("Analyzing entry page...", 0, 1, 0L))
+        try {
+            onProgress(CrawlProgress("Analyzing entry page...", 0, 1, 0L))
 
-        while (currentFrontier.isNotEmpty() && downloadedCount.get() < maxFiles) {
-            coroutineContext.ensureActive()
-            val nextFrontier = ConcurrentHashMap<String, Pair<HttpUrl, Int>>()
+            while (currentFrontier.isNotEmpty() && downloadedCount.get() < maxFiles) {
+                coroutineContext.ensureActive()
+                val nextFrontier = ConcurrentHashMap<String, Pair<HttpUrl, Int>>()
 
-            coroutineScope {
-                currentFrontier.map { (url, depth) ->
-                    async(Dispatchers.IO) {
-                        semaphore.withPermit {
-                            coroutineContext.ensureActive()
-                            if (downloadedCount.get() >= maxFiles) return@withPermit
+                coroutineScope {
+                    currentFrontier.map { (url, depth) ->
+                        async(Dispatchers.IO) {
+                            semaphore.withPermit {
+                                coroutineContext.ensureActive()
+                                if (downloadedCount.get() >= maxFiles) return@withPermit
 
-                            val cleanUrlStr = stripFragment(url)
-                            val isEntryPage = (cleanUrlStr == normalizedStart)
-                            val localRelPath = urlToLocalPath[cleanUrlStr]
-                                ?: computeLocalRelPath(url, baseDirUrl, forceHtml = false).also {
-                                    urlToLocalPath[cleanUrlStr] = it
+                                val cleanUrlStr = stripFragment(url)
+                                val isEntryPage = (cleanUrlStr == normalizedStart)
+                                val localRelPath = urlToLocalPath[cleanUrlStr]
+                                    ?: computeLocalRelPath(url, baseDirUrl, forceHtml = false).also {
+                                        urlToLocalPath[cleanUrlStr] = it
+                                    }
+
+                                val targetFile = File(stagingDir, localRelPath)
+                                if (targetFile.exists() && targetFile.length() > 0L) {
+                                    return@withPermit
                                 }
 
-                            val targetFile = File(outputDir, localRelPath)
-                            if (targetFile.exists() && targetFile.length() > 0L) {
-                                return@withPermit
-                            }
+                                val expectedExt = getExtension(localRelPath)
+                                val downloaded = downloadFile(
+                                    url, targetFile, expectedExt, isEntryPage,
+                                    onSoft404 = { skippedSoft404Count.incrementAndGet() },
+                                    onFail = {
+                                        val c = failedCount.incrementAndGet()
+                                        if (c <= 10) DebugLogger.log("Crawler", "Skipped/failed: $url")
+                                    }
+                                ) ?: return@withPermit
 
-                            val expectedExt = getExtension(localRelPath)
-                            val downloaded = downloadFile(
-                                url, targetFile, expectedExt, isEntryPage,
-                                onSoft404 = { skippedSoft404Count.incrementAndGet() },
-                                onFail = {
-                                    val c = failedCount.incrementAndGet()
-                                    if (c <= 10) DebugLogger.log("Crawler", "Skipped/failed: $url")
-                                }
-                            ) ?: return@withPermit
+                                val done = downloadedCount.incrementAndGet()
+                                val bytesNow = totalBytes.addAndGet(downloaded.bytesWritten)
 
-                            val done = downloadedCount.incrementAndGet()
-                            val bytesNow = totalBytes.addAndGet(downloaded.bytesWritten)
-
-                            if (done == 1 || done % 4 == 0) {
-                                onProgress(
-                                    CrawlProgress(
-                                        phase = "Saving assets ($done/${visitedUrls.size})",
-                                        downloadedFiles = done,
-                                        totalDiscovered = visitedUrls.size,
-                                        downloadedBytes = bytesNow
+                                if (done == 1 || done % 4 == 0) {
+                                    onProgress(
+                                        CrawlProgress(
+                                            phase = "Saving assets ($done/${visitedUrls.size})",
+                                            downloadedFiles = done,
+                                            totalDiscovered = visitedUrls.size,
+                                            downloadedBytes = bytesNow
+                                        )
                                     )
-                                )
-                            }
-
-                            val contentType = downloaded.contentType.lowercase()
-                            val isHtml = (contentType.contains("text/html") || expectedExt in htmlExtensions) &&
-                                (isEntryPage || expectedExt.isEmpty() || expectedExt in htmlExtensions)
-                            val isCss = contentType.contains("text/css") || expectedExt == "css"
-                            val isJs = contentType.contains("javascript") || expectedExt == "js"
-
-                            if (isHtml && depth <= 2) {
-                                val rawHtml = runCatching { targetFile.readText(Charsets.UTF_8) }.getOrNull()
-                                if (rawHtml != null) {
-                                    val rewritten = processHtml(
-                                        rawHtml = rawHtml,
-                                        pageUrl = url,
-                                        baseDirUrl = baseDirUrl,
-                                        includeExternalMedia = includeExternalMedia,
-                                        captureTitle = (isEntryPage && customTitle.isNullOrBlank()),
-                                        onTitleFound = { t ->
-                                            if (t.lowercase() !in genericErrorTitles) {
-                                                detectedTitle[0] = t
-                                            }
-                                        },
-                                        onDiscover = { resolved, isSubPage ->
-                                            val key = stripFragment(resolved)
-                                            if (visitedUrls.size < maxFiles && visitedUrls.add(key)) {
-                                                val rel = computeLocalRelPath(resolved, baseDirUrl, forceHtml = isSubPage)
-                                                urlToLocalPath[key] = rel
-                                                nextFrontier[key] = resolved to (if (isSubPage) depth + 1 else depth)
-                                            }
-                                        }
-                                    )
-                                    targetFile.writeText(rewritten, Charsets.UTF_8)
                                 }
-                            } else if (isCss) {
-                                val rawCss = runCatching { targetFile.readText(Charsets.UTF_8) }.getOrNull()
-                                if (rawCss != null) {
-                                    val rewritten = processCss(
-                                        rawCss = rawCss,
-                                        cssUrl = url,
-                                        baseDirUrl = baseDirUrl,
-                                        includeExternalMedia = includeExternalMedia,
-                                        onDiscover = { resolved ->
-                                            val key = stripFragment(resolved)
-                                            if (visitedUrls.size < maxFiles && visitedUrls.add(key)) {
-                                                val rel = computeLocalRelPath(resolved, baseDirUrl, forceHtml = false)
-                                                urlToLocalPath[key] = rel
-                                                nextFrontier[key] = resolved to depth
+
+                                val contentType = downloaded.contentType.lowercase()
+                                val isHtml = (contentType.contains("text/html") || expectedExt in htmlExtensions) &&
+                                    (isEntryPage || expectedExt.isEmpty() || expectedExt in htmlExtensions)
+                                val isCss = contentType.contains("text/css") || expectedExt == "css"
+                                val isJs = contentType.contains("javascript") || expectedExt == "js" || expectedExt == "mjs"
+
+                                if (isHtml && depth <= 2) {
+                                    val rawHtml = runCatching { targetFile.readText(Charsets.UTF_8) }.getOrNull()
+                                    if (rawHtml != null) {
+                                        val rewritten = processHtml(
+                                            rawHtml = rawHtml,
+                                            pageUrl = url,
+                                            baseDirUrl = baseDirUrl,
+                                            includeExternalMedia = includeExternalMedia,
+                                            captureTitle = (isEntryPage && customTitle.isNullOrBlank()),
+                                            onTitleFound = { t ->
+                                                if (t.lowercase() !in genericErrorTitles) {
+                                                    detectedTitle[0] = t
+                                                }
+                                            },
+                                            onDiscover = { resolved, isSubPage ->
+                                                val key = stripFragment(resolved)
+                                                if (visitedUrls.size < maxFiles && visitedUrls.add(key)) {
+                                                    val rel = computeLocalRelPath(resolved, baseDirUrl, forceHtml = isSubPage)
+                                                    urlToLocalPath[key] = rel
+                                                    nextFrontier[key] = resolved to (if (isSubPage) depth + 1 else depth)
+                                                }
                                             }
-                                        }
-                                    )
-                                    targetFile.writeText(rewritten, Charsets.UTF_8)
-                                }
-                            } else if (isJs) {
-                                val fileName = targetFile.name.lowercase()
-                                val isThirdPartyLib = skippedJsLibs.any { fileName.contains(it) }
-                                if (!isThirdPartyLib && targetFile.length() < 3 * 1024 * 1024) {
-                                    val rawJs = runCatching { targetFile.readText(Charsets.UTF_8) }.getOrNull()
-                                    if (rawJs != null) {
-                                        val rewritten = processJs(
-                                            rawJs = rawJs,
-                                            jsUrl = url,
-                                            entryBaseUrl = baseDirUrl,
+                                        )
+                                        targetFile.writeText(rewritten, Charsets.UTF_8)
+                                    }
+                                } else if (isCss) {
+                                    val rawCss = runCatching { targetFile.readText(Charsets.UTF_8) }.getOrNull()
+                                    if (rawCss != null) {
+                                        val rewritten = processCss(
+                                            rawCss = rawCss,
+                                            cssUrl = url,
+                                            baseDirUrl = baseDirUrl,
                                             includeExternalMedia = includeExternalMedia,
                                             onDiscover = { resolved ->
                                                 val key = stripFragment(resolved)
@@ -237,22 +220,54 @@ class DeckCrawler {
                                         )
                                         targetFile.writeText(rewritten, Charsets.UTF_8)
                                     }
+                                } else if (isJs) {
+                                    val fileName = targetFile.name.lowercase()
+                                    val isThirdPartyLib = skippedJsLibs.any { fileName.contains(it) }
+                                    if (!isThirdPartyLib && targetFile.length() < 3 * 1024 * 1024) {
+                                        val rawJs = runCatching { targetFile.readText(Charsets.UTF_8) }.getOrNull()
+                                        if (rawJs != null) {
+                                            val rewritten = processJs(
+                                                rawJs = rawJs,
+                                                jsUrl = url,
+                                                entryBaseUrl = baseDirUrl,
+                                                includeExternalMedia = includeExternalMedia,
+                                                onDiscover = { resolved ->
+                                                    val key = stripFragment(resolved)
+                                                    if (visitedUrls.size < maxFiles && visitedUrls.add(key)) {
+                                                        val rel = computeLocalRelPath(resolved, baseDirUrl, forceHtml = false)
+                                                        urlToLocalPath[key] = rel
+                                                        nextFrontier[key] = resolved to depth
+                                                    }
+                                                }
+                                            )
+                                            targetFile.writeText(rewritten, Charsets.UTF_8)
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }.awaitAll()
+                    }.awaitAll()
+                }
+
+                currentFrontier = nextFrontier.values.toList()
             }
 
-            currentFrontier = nextFrontier.values.toList()
-        }
+            if (downloadedCount.get() == 0) {
+                throw java.io.IOException("Could not download entry page from $startUrl")
+            }
 
-        val manifestFile = File(outputDir, "deckvault-manifest.json")
-        if (!manifestFile.exists()) {
-            val safeName = detectedTitle[0].replace("\"", "'")
-            manifestFile.writeText(
-                """{"name":"$safeName","short_name":"$safeName","start_url":"/$entryLocalPath","display":"standalone","background_color":"#000000","theme_color":"#1A56DB"}"""
-            )
+            val manifestFile = File(stagingDir, "deckvault-manifest.json")
+            if (!manifestFile.exists()) {
+                val safeName = detectedTitle[0].replace("\"", "'")
+                manifestFile.writeText(
+                    """{"name":"$safeName","short_name":"$safeName","start_url":"/$entryLocalPath","display":"standalone","background_color":"#000000","theme_color":"#1A56DB"}"""
+                )
+            }
+
+            swapDirectorySafely(stagingDir, outputDir)
+        } catch (e: Throwable) {
+            stagingDir.deleteRecursively()
+            throw e
         }
 
         DebugLogger.log(
@@ -263,7 +278,7 @@ class DeckCrawler {
 
         onProgress(
             CrawlProgress(
-                phase = "Finalizing offline deck...",
+                phase = "Finalizing offline site...",
                 downloadedFiles = downloadedCount.get(),
                 totalDiscovered = visitedUrls.size,
                 downloadedBytes = totalBytes.get()
@@ -279,8 +294,31 @@ class DeckCrawler {
             fileCount = downloadedCount.get(),
             totalBytes = totalBytes.get(),
             savedAtMillis = System.currentTimeMillis(),
-            includeExternalMedia = includeExternalMedia
+            includeExternalMedia = includeExternalMedia,
+            category = category.trim()
         )
+    }
+
+    private fun swapDirectorySafely(stagingDir: File, outputDir: File) {
+        if (!outputDir.exists()) {
+            if (!stagingDir.renameTo(outputDir)) {
+                stagingDir.copyRecursively(outputDir, overwrite = true)
+                stagingDir.deleteRecursively()
+            }
+            return
+        }
+
+        val backupDir = File(outputDir.parentFile ?: File("."), "${outputDir.name}.bak_${System.nanoTime()}")
+        if (backupDir.exists()) backupDir.deleteRecursively()
+        if (!outputDir.renameTo(backupDir)) {
+            throw java.io.IOException("Failed to prepare directory swap for ${outputDir.name}")
+        }
+        if (stagingDir.renameTo(outputDir)) {
+            backupDir.deleteRecursively()
+        } else {
+            backupDir.renameTo(outputDir)
+            throw java.io.IOException("Failed to activate downloaded files for ${outputDir.name}")
+        }
     }
 
     private fun processHtml(
@@ -299,23 +337,29 @@ class DeckCrawler {
         }
 
         val replacements = LinkedHashMap<String, String>()
+        val srcsetAttrReplacements = LinkedHashMap<String, String>()
 
-        fun handleAttrValue(rawVal: String, isLinkTag: Boolean, isAnchorTag: Boolean, isIframe: Boolean) {
+        fun handleAttrValue(
+            rawVal: String,
+            isLinkTag: Boolean,
+            isAnchorTag: Boolean,
+            isIframe: Boolean
+        ): String? {
             val trimmed = rawVal.trim()
-            if (!isFetchableReference(trimmed)) return
-            val resolved = resolveUrlSafe(pageUrl, trimmed) ?: return
+            if (!isFetchableReference(trimmed)) return null
+            val resolved = resolveUrlSafe(pageUrl, trimmed) ?: return null
             val ext = getExtension(resolved.encodedPath)
             val insideBase = isInsideBaseDir(resolved, baseDirUrl)
 
             if (isAnchorTag) {
                 val isDocOrMedia = ext in mediaAndDocExtensions
                 val isLocalHtml = insideBase && (ext.isEmpty() || ext in htmlExtensions)
-                if (!isDocOrMedia && !isLocalHtml) return
-                if (!insideBase && !includeExternalMedia) return
+                if (!isDocOrMedia && !isLocalHtml) return null
+                if (!insideBase && !includeExternalMedia) return null
                 onDiscover(resolved, isLocalHtml)
             } else {
                 if (!insideBase && !includeExternalMedia && !isLinkTag && ext !in setOf("css", "js")) {
-                    if (resolved.host != baseDirUrl.host) return
+                    if (resolved.host != baseDirUrl.host) return null
                 }
                 val isSubPage = isIframe || (insideBase && ext in htmlExtensions)
                 onDiscover(resolved, isSubPage)
@@ -324,7 +368,9 @@ class DeckCrawler {
             if (!insideBase) {
                 val localPath = "/" + computeLocalRelPath(resolved, baseDirUrl, forceHtml = isIframe)
                 replacements[trimmed] = localPath
+                return localPath
             }
+            return null
         }
 
         for (el in doc.allElements) {
@@ -336,6 +382,12 @@ class DeckCrawler {
             for (attr in lazyAttributes) {
                 if (el.hasAttr(attr)) {
                     handleAttrValue(el.attr(attr), isLink, isAnchor, isIframe)
+                }
+            }
+            if (tag == "param" && el.hasAttr("name") && el.hasAttr("value")) {
+                val paramName = el.attr("name").lowercase()
+                if (paramName in flashParamNames) {
+                    handleAttrValue(el.attr("value"), false, false, false)
                 }
             }
             for (evAttr in eventAttributes) {
@@ -354,10 +406,27 @@ class DeckCrawler {
             }
             for (srcsetAttr in listOf("srcset", "data-srcset")) {
                 if (el.hasAttr(srcsetAttr)) {
-                    val entries = el.attr(srcsetAttr).split(",")
+                    val originalSrcset = el.attr(srcsetAttr)
+                    val entries = originalSrcset.split(",")
+                    val localMap = LinkedHashMap<String, String>()
                     for (entry in entries) {
                         val candidate = entry.trim().split(Regex("\\s+")).firstOrNull() ?: continue
-                        handleAttrValue(candidate, false, false, false)
+                        val localPath = handleAttrValue(candidate, false, false, false)
+                        if (localPath != null && candidate.length >= 4 && candidate != localPath) {
+                            localMap[candidate] = localPath
+                        }
+                    }
+                    if (localMap.isNotEmpty()) {
+                        var rewrittenSrcset = originalSrcset
+                        for ((orig, repl) in localMap.entries.sortedByDescending { it.key.length }) {
+                            val tokenRegex = Regex("""(^|[,\s])""" + Regex.escape(orig) + """(?=[,\s]|$)""")
+                            rewrittenSrcset = tokenRegex.replace(rewrittenSrcset) { mr ->
+                                mr.groupValues[1] + repl
+                            }
+                        }
+                        if (rewrittenSrcset != originalSrcset) {
+                            srcsetAttrReplacements[originalSrcset] = rewrittenSrcset
+                        }
                     }
                 }
             }
@@ -384,10 +453,17 @@ class DeckCrawler {
         }
 
         var result = rawHtml
-        for ((orig, localReplacement) in replacements) {
+        for ((origSrcset, replSrcset) in srcsetAttrReplacements.entries.sortedByDescending { it.key.length }) {
+            result = result.replace("\"$origSrcset\"", "\"$replSrcset\"")
+            result = result.replace("'$origSrcset'", "'$replSrcset'")
+        }
+        for ((orig, localReplacement) in replacements.entries.sortedByDescending { it.key.length }) {
             if (orig.length >= 4 && orig != localReplacement) {
                 result = result.replace("\"$orig\"", "\"$localReplacement\"")
                 result = result.replace("'$orig'", "'$localReplacement'")
+                val unquotedCssUrl = Regex("""url\(\s*""" + Regex.escape(orig) + """\s*\)""", RegexOption.IGNORE_CASE)
+                val safeRepl = Regex.escapeReplacement("url($localReplacement)")
+                result = unquotedCssUrl.replace(result, safeRepl)
             }
         }
         return result
@@ -421,7 +497,7 @@ class DeckCrawler {
         cssImportRegex.findAll(rawCss).forEach { handleCssRef(it.groupValues[1]) }
 
         var result = rawCss
-        for ((orig, repl) in replacements) {
+        for ((orig, repl) in replacements.entries.sortedByDescending { it.key.length }) {
             if (orig.length >= 4 && orig != repl) {
                 result = result.replace(orig, repl)
             }
@@ -460,7 +536,7 @@ class DeckCrawler {
         }
 
         var result = rawJs
-        for ((orig, repl) in replacements) {
+        for ((orig, repl) in replacements.entries.sortedByDescending { it.key.length }) {
             if (orig.length >= 6 && orig != repl) {
                 result = result.replace("\"$orig\"", "\"$repl\"")
                 result = result.replace("'$orig'", "'$repl'")
@@ -610,7 +686,7 @@ class DeckCrawler {
         }
 
         val decoded = try {
-            URLDecoder.decode(rawRel, "UTF-8")
+            URLDecoder.decode(rawRel.replace("+", "%2B"), "UTF-8")
         } catch (_: Exception) {
             rawRel
         }
@@ -664,5 +740,16 @@ class DeckCrawler {
         val segments = url.pathSegments.filter { it.isNotBlank() && !it.equals("index.html", true) }
         val raw = segments.lastOrNull() ?: url.host
         return raw.replace("_", " ").replace("-", " ").replaceFirstChar { it.uppercase() }
+    }
+
+    companion object {
+        private val defaultClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(25, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+        }
     }
 }

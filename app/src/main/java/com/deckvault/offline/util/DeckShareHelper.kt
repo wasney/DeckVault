@@ -18,6 +18,7 @@ import java.util.zip.ZipOutputStream
 object DeckShareHelper {
 
     private const val META_ENTRY_NAME = "deckvault_meta.json"
+    private const val SITE_META_ENTRY_NAME = "sitevault_meta.json"
 
     fun exportDeckToZip(
         context: Context,
@@ -34,9 +35,9 @@ object DeckShareHelper {
             .trim()
             .replace(Regex("""\s+"""), "_")
             .take(40)
-            .ifEmpty { "Deck_${deck.id}" }
+            .ifEmpty { "Site_${deck.id}" }
 
-        val outZip = File(shareDir, "${safeName}.deckvault.zip")
+        val outZip = File(shareDir, "${safeName}.sitevault.zip")
         val deckDir = repo.getDeckDir(deck.id)
         val allFiles = deckDir.walkTopDown().filter { it.isFile }.toList()
         val total = allFiles.size.coerceAtLeast(1)
@@ -76,6 +77,7 @@ object DeckShareHelper {
         context: Context,
         repo: DeckRepository,
         uri: Uri,
+        defaultCategory: String = "",
         onProgress: (Int) -> Unit
     ): SavedDeck {
         val newId = UUID.randomUUID().toString().take(8)
@@ -84,11 +86,12 @@ object DeckShareHelper {
             mkdirs()
         }
         val canonicalRoot = deckDir.canonicalFile
+        val rootPrefix = canonicalRoot.path + File.separator
         var parsedMeta: JSONObject? = null
         var fileCount = 0
         var totalBytes = 0L
 
-        DebugLogger.log("Import", "Importing deck bundle from $uri into $newId")
+        DebugLogger.log("Import", "Importing site bundle from $uri into $newId")
 
         try {
             val inputStream = context.contentResolver.openInputStream(uri)
@@ -100,13 +103,13 @@ object DeckShareHelper {
                 while (entry != null) {
                     val name = entry.name.replace("\\", "/").trimStart('/')
                     if (!entry.isDirectory && name.isNotEmpty() && !name.contains("..")) {
-                        if (name == META_ENTRY_NAME) {
+                        if (name == META_ENTRY_NAME || name == SITE_META_ENTRY_NAME) {
                             val metaText = zis.readBytes().toString(Charsets.UTF_8)
                             parsedMeta = runCatching { JSONObject(metaText) }.getOrNull()
                         } else {
                             val relPath = if (name.startsWith("files/")) name.removePrefix("files/") else name
                             val destFile = File(canonicalRoot, relPath).canonicalFile
-                            if (destFile.path.startsWith(canonicalRoot.path)) {
+                            if (destFile.path == canonicalRoot.path || destFile.path.startsWith(rootPrefix)) {
                                 destFile.parentFile?.mkdirs()
                                 BufferedOutputStream(FileOutputStream(destFile)).use { bos ->
                                     while (true) {
@@ -129,18 +132,25 @@ object DeckShareHelper {
             }
 
             if (fileCount == 0) {
-                throw IllegalStateException("The selected ZIP did not contain any web deck files.")
+                throw IllegalStateException("The selected ZIP did not contain any website files.")
             }
 
             val entryFile = parsedMeta?.optString("entryFile")?.takeIf {
                 it.isNotBlank() && (File(deckDir, it).exists() || File(deckDir, "$it.gz").exists())
             } ?: detectEntryHtml(deckDir)
 
-            val title = parsedMeta?.optString("title")?.takeIf { it.isNotBlank() } ?: "Imported Deck"
+            val title = parsedMeta?.optString("title")?.takeIf { it.isNotBlank() } ?: "Imported Site"
             val sourceUrl = parsedMeta?.optString("sourceUrl")?.takeIf { it.isNotBlank() } ?: "local://imported"
             val baseDirUrl = parsedMeta?.optString("baseDirUrl")?.takeIf { it.isNotBlank() } ?: ""
             val optPreset = parsedMeta?.optString("optimizationPreset", "original") ?: "original"
             val origBytes = parsedMeta?.optLong("originalBytes", 0L) ?: 0L
+            val rawCategory = defaultCategory.trim()
+                .ifBlank { parsedMeta?.optString("category", "")?.trim().orEmpty() }
+            val resolvedCategory = if (rawCategory.isNotBlank() && !DeckRepository.isReservedFolderName(rawCategory)) {
+                repo.addFolder(rawCategory) ?: ""
+            } else {
+                ""
+            }
 
             val saved = SavedDeck(
                 id = newId,
@@ -153,10 +163,11 @@ object DeckShareHelper {
                 savedAtMillis = System.currentTimeMillis(),
                 includeExternalMedia = true,
                 optimizationPreset = optPreset,
-                originalBytes = origBytes
+                originalBytes = origBytes,
+                category = resolvedCategory
             )
             repo.upsertDeck(saved)
-            DebugLogger.log("Import", "Imported '${saved.title}' ($fileCount files, ${DeckRepository.formatBytes(totalBytes)}, entry=$entryFile)")
+            DebugLogger.log("Import", "Imported '${saved.title}' ($fileCount files, ${DeckRepository.formatBytes(totalBytes)}, entry=$entryFile, folder=$resolvedCategory)")
             return saved
         } catch (e: Exception) {
             deckDir.deleteRecursively()

@@ -57,7 +57,7 @@ object AppUpdateManager {
             val request = Request.Builder()
                 .url(RELEASES_API_URL)
                 .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "DeckVault-Android/$currentVersion")
+                .header("User-Agent", "SiteVault-Android/$currentVersion")
                 .build()
 
             client.newCall(request).execute().use { response ->
@@ -148,7 +148,7 @@ object AppUpdateManager {
         return GitHubReleaseInfo(
             tagName = tagName,
             versionName = cleanVersion,
-            title = obj.optString("name").ifBlank { "DeckVault $tagName" },
+            title = obj.optString("name").ifBlank { "SiteVault $tagName" },
             notes = obj.optString("body").ifBlank { "No release notes provided." },
             htmlUrl = obj.optString("html_url").ifBlank { GITHUB_RELEASES_URL },
             apkName = apkName,

@@ -85,8 +85,8 @@ class DeckViewerActivity : AppCompatActivity() {
         val deckId = launchIntent?.getStringExtra(EXTRA_DECK_ID)
         val deck = deckId?.let { repo.getDeckById(it) }
         if (deck == null) {
-            DebugLogger.error("Viewer", "Saved deck not found for id=$deckId")
-            Toast.makeText(this, "Saved deck not found.", Toast.LENGTH_LONG).show()
+            DebugLogger.error("Viewer", "Saved site not found for id=$deckId")
+            Toast.makeText(this, "Saved website not found.", Toast.LENGTH_LONG).show()
             finish()
             return
         }
@@ -99,7 +99,7 @@ class DeckViewerActivity : AppCompatActivity() {
         server = null
         currentDeck = deck
 
-        DebugLogger.log("Viewer", "Opening deck '${deck.title}' (id=${deck.id}, files=${deck.fileCount})")
+        DebugLogger.log("Viewer", "Opening site '${deck.title}' (id=${deck.id}, files=${deck.fileCount})")
 
         lifecycleScope.launch {
             try {
@@ -143,7 +143,6 @@ class DeckViewerActivity : AppCompatActivity() {
         val settings = binding.webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
-        settings.databaseEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = true
         settings.mediaPlaybackRequiresUserGesture = false
@@ -208,15 +207,29 @@ class DeckViewerActivity : AppCompatActivity() {
                 val tempWebView = WebView(this@DeckViewerActivity)
                 tempWebView.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
-                        val target = req?.url ?: return true
+                        val target = req?.url ?: run {
+                            tempWebView.destroy()
+                            return true
+                        }
                         if (!handleNavigationUrl(target)) {
                             binding.webView.loadUrl(target.toString())
                         }
                         tempWebView.destroy()
                         return true
                     }
+
+                    override fun onReceivedError(
+                        v: WebView?,
+                        req: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        tempWebView.destroy()
+                    }
                 }
-                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: run {
+                    tempWebView.destroy()
+                    return false
+                }
                 transport.webView = tempWebView
                 resultMsg.sendToTarget()
                 return true
@@ -250,9 +263,16 @@ class DeckViewerActivity : AppCompatActivity() {
 
         if (pathLower.endsWith(".pdf") && localBaseUrl.isNotEmpty() && urlStr.startsWith(localBaseUrl)) {
             val deck = currentDeck ?: return false
-            val relPath = URLDecoder.decode(uri.path?.trimStart('/') ?: "", "UTF-8")
-            val pdfFile = File(repo.getDeckDir(deck.id), relPath)
-            if (pdfFile.exists()) {
+            val rawRel = (uri.encodedPath ?: uri.path ?: "").trimStart('/')
+            val relPath = try {
+                URLDecoder.decode(rawRel.replace("+", "%2B"), "UTF-8")
+            } catch (_: Exception) {
+                rawRel
+            }
+            val canonicalRoot = repo.getDeckDir(deck.id).canonicalFile
+            val rootPrefix = canonicalRoot.path + File.separator
+            val pdfFile = File(canonicalRoot, relPath).canonicalFile
+            if (pdfFile.path.startsWith(rootPrefix) && pdfFile.exists() && pdfFile.isFile) {
                 val intent = Intent(this, PdfViewerActivity::class.java).apply {
                     putExtra(PdfViewerActivity.EXTRA_PDF_PATH, pdfFile.absolutePath)
                     putExtra(PdfViewerActivity.EXTRA_PDF_TITLE, pdfFile.name)

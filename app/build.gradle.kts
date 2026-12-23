@@ -11,8 +11,8 @@ android {
         applicationId = "com.deckvault.offline"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.1.1"
+        versionCode = 13
+        versionName = "1.2.0-beta.1"
     }
 
     signingConfigs {
@@ -60,10 +60,14 @@ android {
         viewBinding = true
         buildConfig = true
     }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 extensions.configure<org.gradle.api.plugins.BasePluginExtension> {
-    archivesName.set("DeckVault-v${android.defaultConfig.versionName}")
+    archivesName.set("SiteVault-v${android.defaultConfig.versionName}")
 }
 
 dependencies {
@@ -81,4 +85,9 @@ dependencies {
     implementation("androidx.media3:media3-transformer:1.5.1")
     implementation("androidx.media3:media3-effect:1.5.1")
     implementation("androidx.media3:media3-common:1.5.1")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testImplementation("org.json:json:20240303")
 }

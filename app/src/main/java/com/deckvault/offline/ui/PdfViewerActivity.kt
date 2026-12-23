@@ -52,8 +52,12 @@ class PdfViewerActivity : AppCompatActivity() {
             fileDescriptor = fd
             pdfRenderer = renderer
 
+            val maxRenderWidth = minOf(
+                resources.displayMetrics.widthPixels.toFloat().coerceAtLeast(720f),
+                1440f
+            )
             binding.rvPdfPages.layoutManager = LinearLayoutManager(this)
-            binding.rvPdfPages.adapter = PdfPageAdapter(renderer)
+            binding.rvPdfPages.adapter = PdfPageAdapter(renderer, maxRenderWidth)
         } catch (e: Exception) {
             Toast.makeText(this, "Could not open PDF: ${e.message}", Toast.LENGTH_LONG).show()
             finish()
@@ -69,8 +73,10 @@ class PdfViewerActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private class PdfPageAdapter(private val renderer: PdfRenderer) :
-        RecyclerView.Adapter<PdfPageAdapter.PageViewHolder>() {
+    private class PdfPageAdapter(
+        private val renderer: PdfRenderer,
+        private val maxWidth: Float
+    ) : RecyclerView.Adapter<PdfPageAdapter.PageViewHolder>() {
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PageViewHolder {
             val b = ItemPdfPageBinding.inflate(LayoutInflater.from(parent.context), parent, false)
@@ -79,7 +85,6 @@ class PdfViewerActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(holder: PageViewHolder, position: Int) {
             val page = renderer.openPage(position)
-            val maxWidth = 1600f
             val scale = (maxWidth / page.width.coerceAtLeast(1)).coerceIn(1f, 2f)
             val targetW = (page.width * scale).toInt().coerceAtLeast(1)
             val targetH = (page.height * scale).toInt().coerceAtLeast(1)
@@ -89,6 +94,11 @@ class PdfViewerActivity : AppCompatActivity() {
             page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
             page.close()
             holder.itemBinding.ivPdfPage.setImageBitmap(bmp)
+        }
+
+        override fun onViewRecycled(holder: PageViewHolder) {
+            holder.itemBinding.ivPdfPage.setImageDrawable(null)
+            super.onViewRecycled(holder)
         }
 
         override fun getItemCount(): Int = renderer.pageCount
